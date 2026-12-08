@@ -7,8 +7,7 @@
 <link rel="icon" type="image/png" href="logo.png">
 <link rel="apple-touch-icon" href="logo.png">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.5.0/dist/tabler-icons.min.css">
-<!-- Supabase JS client (used only if HG_SUPABASE_URL + HG_SUPABASE_KEY are set below) -->
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+<!-- Backend is a Vercel serverless API (see HG_API_BASE below); no client SDK needed. -->
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{height:100%;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;background:#f4f4f2;color:#1a1a18;font-size:14px}
@@ -1360,12 +1359,13 @@ html.dark .land-foot{border-color:rgba(255,255,255,.06)}
 // ═══════════════════════════════════════════════════════════
 
 // ─── Supabase config — enables shared cross-device data ─────
-var HG_SUPABASE_URL = 'https://oitkmhoayqnvhujjsfrs.supabase.co';
-var HG_SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9pdGttaG9heXFudmh1ampzZnJzIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODU5MzA1MzcsImV4cCI6MjEwMTUwNjUzN30.SW0Aan2M2DKme9SyBIcALdk8I0utgMsSgfCv3DBF7aA';
+// Backend moved from Supabase to a Vercel serverless API (Neon Postgres behind it).
+// The public GitHub Pages URL is unchanged — only this endpoint changed.
+var HG_API_BASE = 'https://homeland-helpdesk-api.vercel.app';
 
 var DB_KEY='hg_helpdesk_v1', SESSION_KEY='hg_session_v1', THEME_KEY='hg_theme';
 var db=null, me=null, filter='all', activeTicket=null;
-var supa=null, useSupa=false;
+var useSupa=false, _pollTimer=null; // useSupa: connected to the shared Vercel API
 
 // ═══════════════════════════════════════════════════════
 //  CONCURRENCY-SAFE SYNC
@@ -1721,61 +1721,64 @@ function sweepAutoClose(){
 }
 
 // ─── Persistence — Supabase (shared) if configured, else localStorage ───
+function _api(path, opts){ return fetch(String(HG_API_BASE).replace(/\/$/,'') + path, opts); }
+
 function initStorage(){
-  // If Supabase credentials are set AND the SDK loaded, use the shared backend
-  if(HG_SUPABASE_URL && HG_SUPABASE_KEY && window.supabase && window.supabase.createClient){
-    try{
-      supa = window.supabase.createClient(HG_SUPABASE_URL, HG_SUPABASE_KEY, {realtime:{params:{eventsPerSecond:10}}});
-      useSupa = true;
-      return supa.from('hg_state').select('data,updated').eq('id',1).maybeSingle()
-        .then(function(res){
-          if(res.error){
-            console.error('Supabase load error:', res.error);
-            toast('Backend read failed: '+res.error.message,'error');
-            useSupa=false; return loadLocal();
-          }
-          if(res.data && res.data.data && res.data.data.users && res.data.data.users.length){
-            db = res.data.data; ensureDefaults();
-            lastRowUpdated = res.data.updated;            // remember the version we loaded
-          } else {
-            // First-time init — seed the backend
-            db = seedDB();
-            var seedTs = new Date().toISOString();
-            return supa.from('hg_state').upsert({id:1, data: db, updated:seedTs}).select('updated').then(function(up){
-              lastRowUpdated = (up && up.data && up.data[0] && up.data[0].updated) || seedTs;
-            });
-          }
-        })
-        .then(function(){
-          // Realtime — pull in updates from other devices. Because every WRITE
-          // now merges into canonical server state, the row is always the full
-          // union of everyone's changes, so replacing our local copy from it is
-          // safe (and correctly propagates deletions).
-          supa.channel('hg_state_ch').on('postgres_changes',{event:'*',schema:'public',table:'hg_state'}, function(payload){
-            if(!payload.new || !payload.new.data)return;
-            var oldTickets = (db && db.tickets) ? db.tickets.slice() : [];
-            var oldNotifs = (db && db.notifications) ? db.notifications.slice() : [];
-            db = payload.new.data; ensureDefaults();
-            if(payload.new.updated) lastRowUpdated = payload.new.updated;
-            detectAndNotify(oldTickets, db.tickets||[]);
-            notifyNewMentions(oldNotifs);
-            if(me){
-              var still = db.users.find(function(u){return u.id===me.id;});
-              if(still){ me=still; renderNotifBell(); if(document.getElementById('screen-app').style.display==='block'){refreshCurrent();if(activeTicket){var t=db.tickets.find(function(x){return x.id===activeTicket.id;}); if(t)openDetail(t.id); else closeDetail();}} }
-              else { toast('Your account was removed by an admin','error'); logout(); }
-            }
-          }).subscribe();
-        })
-        .catch(function(err){
-          console.error('Supabase init failed:', err);
-          toast('Backend unreachable — using local storage','error');
-          useSupa=false; loadLocal();
-        });
-    }catch(e){ console.error(e); useSupa=false; loadLocal(); return Promise.resolve(); }
+  // Shared backend: a Vercel serverless API (Neon Postgres). Falls back to
+  // browser localStorage if the API is unreachable.
+  if(HG_API_BASE){
+    useSupa = true;
+    return _api('/api/state', {method:'GET'})
+      .then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
+      .then(function(res){
+        if(res && res.data && res.data.users && res.data.users.length){
+          db = res.data; ensureDefaults();
+          lastRowUpdated = res.updated;                 // remember the version we loaded
+        } else {
+          // First-time init — seed the backend
+          db = seedDB();
+          var seedTs = Date.now();
+          return _api('/api/state', {method:'PUT', headers:{'Content-Type':'application/json'},
+                      body: JSON.stringify({data:db, updated:seedTs, prev:null})})
+            .then(function(r2){ return r2.json(); })
+            .then(function(up){ lastRowUpdated = (up && up.updated) || seedTs; });
+        }
+      })
+      .then(function(){ setStorageStatus('green','Synced'); startPolling(); })
+      .catch(function(err){
+        console.error('Backend init failed:', err);
+        toast('Backend unreachable — using local storage','error');
+        useSupa=false; loadLocal();
+      });
   }
   // Fallback: browser localStorage
   loadLocal();
   return Promise.resolve();
+}
+
+// Poll the shared state every ~10s and fold in anyone else's changes. Because
+// every WRITE merges into canonical server state, the row is always the full
+// union of everyone's changes, so replacing our local copy from it is safe
+// (and correctly propagates deletions). This replaces Supabase realtime.
+var POLL_MS = 10000;
+function startPolling(){ if(_pollTimer) clearInterval(_pollTimer); _pollTimer = setInterval(pollOnce, POLL_MS); }
+function pollOnce(){
+  if(!useSupa) return;
+  _api('/api/state', {method:'GET'}).then(function(r){ return r.ok ? r.json() : null; }).then(function(res){
+    if(!res || !res.data) return;
+    if(res.updated === lastRowUpdated) return;          // nothing new since we last saw it
+    var oldTickets = (db && db.tickets) ? db.tickets.slice() : [];
+    var oldNotifs = (db && db.notifications) ? db.notifications.slice() : [];
+    db = res.data; ensureDefaults();
+    lastRowUpdated = res.updated;
+    detectAndNotify(oldTickets, db.tickets||[]);
+    notifyNewMentions(oldNotifs);
+    if(me){
+      var still = db.users.find(function(u){return u.id===me.id;});
+      if(still){ me=still; renderNotifBell(); if(document.getElementById('screen-app').style.display==='block'){refreshCurrent();if(activeTicket){var t=db.tickets.find(function(x){return x.id===activeTicket.id;}); if(t)openDetail(t.id); else closeDetail();}} }
+      else { toast('Your account was removed by an admin','error'); logout(); }
+    }
+  }).catch(function(e){ /* transient network blip — next poll retries */ });
 }
 function loadLocal(){
   try{ var raw=localStorage.getItem(DB_KEY); if(raw){ db=JSON.parse(raw); ensureDefaults(); return; } }catch(e){}
@@ -1786,40 +1789,74 @@ function loadLocal(){
 // matches 0 rows -> we re-read, merge (union, nothing dropped) and retry.
 // Pass {replace:true} for an INTENTIONAL full overwrite (e.g. reset), which
 // skips the guard and the merge.
+// Move any NEW inline base64 image (ticket attachment / comment image) OUT to the
+// attachment API, replacing it with the returned URL, so the state we PUT stays
+// tiny (well under the serverless body limit) and we never re-ship image blobs.
+// Already-externalized items are plain URLs (not "data:") and are skipped.
+function _uploadBlob(dataUrl, ticketId, at, by){
+  return _api('/api/attachment', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({data:dataUrl, ticket_id:ticketId, at:at, by:by})})
+    .then(function(r){ return r.json(); })
+    .then(function(j){ return String(HG_API_BASE).replace(/\/$/,'') + (j.url || ('/api/attachment?id='+j.id)); });
+}
+function _externalizeBlobs(){
+  if(!useSupa || !db || !Array.isArray(db.tickets)) return Promise.resolve();
+  var jobs = [];
+  db.tickets.forEach(function(t){
+    (t.attachments||[]).forEach(function(a, i){
+      var s = (typeof a === 'string') ? a : (a && a.data);
+      if(typeof s === 'string' && s.indexOf('data:') === 0){
+        jobs.push(_uploadBlob(s, t.id, (a&&a.at)||t.created, (a&&a.by)||null).then(function(url){
+          if(typeof a === 'string') t.attachments[i] = url;
+          else { a.data = url; a.id = url.split('id=').pop(); }
+        }));
+      }
+    });
+    (t.log||[]).forEach(function(l){
+      if(l && typeof l.image === 'string' && l.image.indexOf('data:') === 0){
+        jobs.push(_uploadBlob(l.image, t.id, l.at, l.user).then(function(url){ l.image = url; }));
+      }
+    });
+  });
+  return Promise.all(jobs);
+}
+
 function saveDB(opts){
   var replace = !!(opts && opts.replace);
-  if(useSupa && supa){
+  if(useSupa){
     setStorageStatus('orange','Saving…');
-    return _persist(replace, 0);
+    return _externalizeBlobs().then(function(){ return _persist(replace, 0); })
+      .catch(function(err){ setStorageStatus('red','Save failed'); console.error(err); });
   }
   try{ localStorage.setItem(DB_KEY, JSON.stringify(db)); }catch(e){}
   return Promise.resolve();
 }
+// Compare-and-swap on the row's `updated` version. If someone wrote since we last
+// saw it, the API returns 409 + current state; we MERGE (union — never drop a
+// ticket) and retry. {replace:true} forces a full overwrite (e.g. reset).
 function _persist(replace, attempt){
-  var newTs = new Date().toISOString();
-  var q = supa.from('hg_state').update({data:db, updated:newTs}).eq('id',1);
-  if(!replace && lastRowUpdated != null) q = q.eq('updated', lastRowUpdated);
-  return q.select('updated').then(function(res){
-    if(res && res.error){ setStorageStatus('red','Save failed'); console.error(res.error); toast('Save failed: '+res.error.message,'error'); return; }
-    var rows = (res && res.data) ? res.data : [];
-    if(rows.length){                                   // our write landed
-      lastRowUpdated = rows[0].updated || newTs;
-      setStorageStatus('green','Synced');
-      return;
-    }
-    // Guard matched 0 rows -> a concurrent write beat us. Re-read, merge, retry.
-    return supa.from('hg_state').select('data,updated').eq('id',1).maybeSingle().then(function(r2){
-      if(!r2 || r2.error || !r2.data || !r2.data.data){ setStorageStatus('red','Save failed'); if(r2&&r2.error)console.error(r2.error); return; }
-      db = mergeState(r2.data.data, db);
+  var newTs = Date.now();
+  var body = replace ? {data:db, updated:newTs, force:true}
+                     : {data:db, updated:newTs, prev:lastRowUpdated};
+  return _api('/api/state', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)})
+    .then(function(r){
+      if(r.ok) return r.json().then(function(j){ return {ok:true, res:j}; });
+      if(r.status===409) return r.json().then(function(j){ return {conflict:true, cur:j}; });
+      throw new Error('HTTP '+r.status);
+    })
+    .then(function(out){
+      if(out.ok){ lastRowUpdated = out.res.updated || newTs; setStorageStatus('green','Synced'); return; }
+      // Conflict: a concurrent write beat us. Merge then retry.
+      var cur = out.cur;
+      if(!cur || !cur.data){ setStorageStatus('red','Save failed'); return; }
+      db = mergeState(cur.data, db);
       ensureDefaults();
-      lastRowUpdated = r2.data.updated;
+      lastRowUpdated = cur.updated;
       _afterMergeRefresh();
-      if(attempt >= 12){                               // extreme contention: write merged state unconditionally (still merged -> no loss)
-        return _persist(true, attempt+1);
-      }
+      if(attempt >= 12){ return _persist(true, attempt+1); }  // extreme contention: force (still merged -> no loss)
       return _persist(replace, attempt+1);
-    });
-  }).catch(function(err){ setStorageStatus('red','Save failed'); console.error(err); });
+    })
+    .catch(function(err){ setStorageStatus('red','Save failed'); console.error(err); });
 }
 function resetDemo(){
   if(!confirm('Reset ALL data back to just the Super Admin account? This wipes every user and query.'))return;
@@ -3561,13 +3598,10 @@ function renderSettings(){
     key:'storage', icon:'database', title:'Where is my data stored?', sub:'Current mode + how to switch to shared backend',
     body:''
       +'<div style="margin-bottom:10px">Current mode: <span id="storage-state"></span></div>'
-      +'<p style="font-size:12px;color:var(--text-secondary);line-height:1.7">When <strong>Supabase</strong> is configured, every device sees the same live data in real time. Otherwise data lives only in this browser.</p>'
+      +'<p style="font-size:12px;color:var(--text-secondary);line-height:1.7">When the <strong>shared backend</strong> is reachable, every device sees the same live data (synced within seconds). Otherwise data lives only in this browser.</p>'
       +'<div class="info-box green" style="margin-top:10px">'
-      +'<strong>To enable / re-check shared cross-device data:</strong><br>'
-      +'1. Create a project at <strong>supabase.com</strong>.<br>'
-      +'2. Run <code>schema.sql</code> in the SQL Editor (top-right of your repo).<br>'
-      +'3. In Supabase → <strong>Settings → API</strong>, copy Project URL + anon public key.<br>'
-      +'4. Paste them in <code>index.html</code> at <code>HG_SUPABASE_URL</code> / <code>HG_SUPABASE_KEY</code>, commit and push.'
+      +'<strong>Shared backend:</strong> a Vercel serverless API (Neon Postgres) at <code>'+esc((HG_API_BASE||'').replace('https://',''))+'</code>.<br>'
+      +'Configured in <code>index.html</code> at <code>HG_API_BASE</code>. No per-device setup needed.'
       +'</div>'
       +'<div class="info-box blue" style="margin-top:10px"><strong>Local mode:</strong> data lives in this browser only (key <code>hg_helpdesk_v1</code>).</div>'
   });
@@ -3577,7 +3611,7 @@ function renderSettings(){
     items.push({
       key:'reset', icon:'tool', title:'Data management', sub:'Reset all data — irreversible (Super Admin only)',
       body:''
-        +'<p style="font-size:12px;color:var(--text-secondary);margin-bottom:12px">Wipe every user, query and department and start fresh. Only the Super Admin account (Vivek) will remain. This affects <strong>everyone using this deployment</strong> — including Supabase.</p>'
+        +'<p style="font-size:12px;color:var(--text-secondary);margin-bottom:12px">Wipe every user, query and department and start fresh. Only the Super Admin account (Vivek) will remain. This affects <strong>everyone using this deployment</strong> — including the shared backend.</p>'
         +'<button class="btn danger" onclick="resetDemo()"><i class="ti ti-refresh"></i> Reset all data</button>'
     });
   }
@@ -4435,14 +4469,13 @@ function setStorageStatus(color, label){
   if(pop && pop.style.display==='block') renderStatusPopover();
 }
 function updateStorageIndicator(){
-  if(useSupa && supa) setStorageStatus('green', 'Synced');
-  else if(!useSupa)   setStorageStatus('gray',  'Local only');
-  else                setStorageStatus('red',   'Disconnected');
+  if(useSupa)       setStorageStatus('green', 'Synced');
+  else              setStorageStatus('gray',  'Local only');
   // Also update the pill inside Settings accordion body
   var stateEl=document.getElementById('storage-state');
   if(stateEl){
     stateEl.innerHTML = useSupa
-      ? '<span class="badge resolved"><i class="ti ti-cloud-check"></i> Supabase — shared across all devices</span>'
+      ? '<span class="badge resolved"><i class="ti ti-cloud-check"></i> Vercel API — shared across all devices</span>'
       : '<span class="badge in-progress"><i class="ti ti-device-desktop"></i> Local browser storage</span>';
   }
 }
@@ -4457,19 +4490,19 @@ function renderStatusPopover(){
   var html='';
   if(_storageStatus.color==='green'){
     html='<div style="display:flex;align-items:center;gap:6px;margin-bottom:8px"><span class="status-dot green"></span><strong>Live &amp; synced</strong></div>'
-      +'Data is stored in <strong>Supabase</strong> and syncs to every device in real time.<br><br>'
-      +'<strong>Project:</strong> '+esc((HG_SUPABASE_URL||'').replace('https://','').replace('.supabase.co',''))+'<br>'
+      +'Data is stored via the <strong>Vercel API</strong> (Neon Postgres) and syncs to every device within seconds.<br><br>'
+      +'<strong>Backend:</strong> '+esc((HG_API_BASE||'').replace('https://',''))+'<br>'
       +'<strong>Users:</strong> '+(db?db.users.length:0)+' · <strong>Queries:</strong> '+(db?db.tickets.length:0);
   } else if(_storageStatus.color==='orange'){
     html='<div style="display:flex;align-items:center;gap:6px;margin-bottom:8px"><span class="status-dot orange"></span><strong>Sync in progress…</strong></div>'
-      +'Your latest change is on its way to Supabase. Other devices will see it within a moment.';
+      +'Your latest change is on its way to the backend. Other devices will see it within a few seconds.';
   } else if(_storageStatus.color==='red'){
     html='<div style="display:flex;align-items:center;gap:6px;margin-bottom:8px"><span class="status-dot red"></span><strong>Backend unreachable</strong></div>'
-      +'Cannot reach Supabase right now. Any changes you make will be lost when you close the tab.<br><br>'
+      +'Cannot reach the backend right now. Any changes you make will be lost when you close the tab.<br><br>'
       +'Check your internet connection or contact your admin.';
   } else {
     html='<div style="display:flex;align-items:center;gap:6px;margin-bottom:8px"><span class="status-dot gray"></span><strong>Local mode</strong></div>'
-      +'Supabase is not configured, so data lives only in this browser. To sync across devices, configure Supabase in <strong>Settings → Where is my data stored?</strong>';
+      +'The shared backend is unreachable, so data lives only in this browser. It will re-sync automatically once the backend is reachable again.';
   }
   body.innerHTML=html;
 }
